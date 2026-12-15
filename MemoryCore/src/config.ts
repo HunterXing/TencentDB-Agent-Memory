@@ -75,6 +75,42 @@ export interface PersonaConfig {
   triggerEveryN: number;
   /** Max scene blocks (default: 20) */
   maxScenes: number;
+  /**
+   * Max bytes for a single scene block file (default: 262144 = 256KB).
+   *
+   * Scene count alone cannot bound prompt size: once the count ceiling is hit
+   * the LLM is told "UPDATE only, no CREATE", so every new memory is appended
+   * into existing files and they grow without bound (observed: 3.2MB files
+   * producing 459K-char prompts and 100s+ LLM calls).
+   *
+   * This limit is enforced in two places:
+   *   1. Prompt — oversized scenes are listed and the LLM is told to compact
+   *      them instead of appending.
+   *   2. Write-back — an update that grows an already-oversized scene is
+   *      rejected and the previous content is restored, so a misbehaving LLM
+   *      cannot blow past the budget.
+   */
+  maxSceneBytes: number;
+  /**
+   * L2 scene-extraction LLM timeout in milliseconds (default: 480000 = 8 min).
+   *
+   * Scene extraction runs a multi-step tool-calling agent over every scene
+   * file, so it needs a longer budget than single-shot calls (llm.timeoutMs).
+   * Large scenes routinely exceeded the former 5-minute hard-coded limit.
+   * The worker renews its lock and PEL claim during execution, so this may
+   * exceed worker.lockTtlMs; it only bounds a single LLM run.
+   */
+  sceneTimeoutMs: number;
+  /**
+   * Max L1 records fed into a single L2 run (default: 200).
+   *
+   * A backlog (e.g. L2 stalled for days) used to be sent to the LLM in one
+   * prompt, which then timed out on every retry. Records beyond this limit
+   * are left past the cursor and drained by an immediately re-enqueued L2.
+   */
+  l2MaxRecordsPerRun: number;
+  /** Max total L1 content characters per L2 run (default: 60000). At least one record is always taken. */
+  l2MaxCharsPerRun: number;
   /** Persona backup count (default: 3) */
   backupCount: number;
   /** Scene blocks backup count (default: 10) */
@@ -103,14 +139,6 @@ export interface PipelineTriggerConfig {
   l2MinIntervalSeconds: number;
   /** L2 max interval: even without new conversations, trigger L2 at most this often per session (default: 3600 = 60 min) */
   l2MaxIntervalSeconds: number;
-  /**
-   * L2 单次抽取最多喂多少条 L1 记忆（default: 150）。
-   * 冷启动/失败重试时游标可能落后很多，原先会把全部积压记录（实测 639 条 /
-   * 26.8 万字符）一次性塞进 prompt；超出的记录留待下一轮（游标只推进到本批）。
-   */
-  l2MaxMemoriesPerExtract: number;
-  /** L2 单次抽取输入内容字符上限（default: 150000），与条数上限同时生效，先到者为准。 */
-  l2MaxPromptChars: number;
   /** Sessions inactive longer than this (hours) stop L2 polling (default: 24) */
   sessionActiveWindowHours: number;
 }
@@ -670,6 +698,10 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
     persona: {
       triggerEveryN: num(personaGroup, "triggerEveryN") ?? 50,
       maxScenes: num(personaGroup, "maxScenes") ?? 15,
+      maxSceneBytes: num(personaGroup, "maxSceneBytes") ?? 262144,
+      sceneTimeoutMs: num(personaGroup, "sceneTimeoutMs") ?? 480_000,
+      l2MaxRecordsPerRun: Math.max(1, num(personaGroup, "l2MaxRecordsPerRun") ?? 200),
+      l2MaxCharsPerRun: Math.max(1, num(personaGroup, "l2MaxCharsPerRun") ?? 60_000),
       backupCount: num(personaGroup, "backupCount") ?? 3,
       sceneBackupCount: num(personaGroup, "sceneBackupCount") ?? 10,
       model: optStr(personaGroup, "model"),
@@ -692,8 +724,6 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       l2DelayAfterL1Seconds: num(pipelineGroup, "l2DelayAfterL1Seconds") ?? 10,
       l2MinIntervalSeconds: num(pipelineGroup, "l2MinIntervalSeconds") ?? 900,
       l2MaxIntervalSeconds: num(pipelineGroup, "l2MaxIntervalSeconds") ?? 3600,
-      l2MaxMemoriesPerExtract: num(pipelineGroup, "l2MaxMemoriesPerExtract") ?? 150,
-      l2MaxPromptChars: num(pipelineGroup, "l2MaxPromptChars") ?? 150000,
       sessionActiveWindowHours: num(pipelineGroup, "sessionActiveWindowHours") ?? 24,
     },
     recall: {

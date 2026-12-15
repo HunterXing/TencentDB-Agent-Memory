@@ -135,7 +135,7 @@ export class SkillWorkerPool {
         });
       } catch (err) {
         this.logger.warn(
-          `[skill-worker-pool] self-heal cold scan failed: ${(err as Error).message}`,
+          `【P2】[skill-worker-pool] self-heal cold scan failed: ${(err as Error).message}`,
         );
       }
     })();
@@ -166,7 +166,7 @@ export class SkillWorkerPool {
             });
           } catch (err) {
             this.logger.warn(
-              `[skill-worker-pool] periodic self-heal failed: ${(err as Error).message}`,
+              `【P2】[skill-worker-pool] periodic self-heal failed: ${(err as Error).message}`,
             );
           }
         })();
@@ -257,6 +257,10 @@ export class SkillWorkerPool {
     // 别的 loop 有独立抑制状态, 天然错峰。
     const suppress = new Map<string, number>();
     const now = () => this.opts.now?.() ?? Date.now();
+    // per-worker 的 suppressed_skip 日志节流状态（首条即发，其余按窗口汇总）
+    const suppressLogged = new Map<string, { since: number; count: number }>();
+    const SUPPRESS_LOG_INTERVAL_MS = 60_000;
+    const SUPPRESS_BACKOFF_MIN_MS = 500;
     const isSuppressed = (a: AgentTuple): boolean => {
       const key = `${a.instance_id}|${a.space_id}|${a.user_id}|${a.team_id}|${a.agent_id}`;
       const until = suppress.get(key);
@@ -283,7 +287,7 @@ export class SkillWorkerPool {
         agent = await this.opts.queue.peekAgent(blockMs);
       } catch (err) {
         if (this.closed) break;
-        this.logger.warn(`[skill-worker-pool] ${workerId} peek error: ${(err as Error).message}`);
+        this.logger.warn(`【P2】[skill-worker-pool] ${workerId} peek error: ${(err as Error).message}`);
         await sleep(200);
         continue;
       }
@@ -292,13 +296,26 @@ export class SkillWorkerPool {
       // 短抑制: 本 loop 刚失败过这个 agent, 短时间内跳过。别的 loop 抑制状态独立,
       // 会拿到别的 agent, 天然让位。
       if (isSuppressed(agent)) {
-        obsLogger.info("skill.worker.suppressed_skip", {
-          worker_id: workerId,
-          instance_id: agent.instance_id,
-          agent_id: agent.agent_id,
-        });
-        // 短睡防止本 loop 空转紧跟着又 peek 到自己刚抑制的 agent
-        await sleep(Math.min(20, suppressTtl));
+        // 抑制背景循环（本 loop 刚失败/抢锁失败 → 20ms 后必然再撞同一个 agent）。
+        // 原实现每次空转都写一条 INFO，60 loop × 单 agent 队列实测 ≈243 条/秒，
+        // 把 json-file 3×10MB 压到 2 分钟窗口，连带废掉全天错误统计。
+        // 改为「首个 + 每 60s 汇总一次」，并退避到 suppressTtl 而非固定 20ms。
+        const prev = suppressLogged.get(workerId);
+        const nowMs = now();
+        if (!prev || nowMs - prev.since >= SUPPRESS_LOG_INTERVAL_MS) {
+          obsLogger.info("skill.worker.suppressed_skip", {
+            worker_id: workerId,
+            instance_id: agent.instance_id,
+            agent_id: agent.agent_id,
+            coalesced_since_ms: prev ? nowMs - prev.since : 0,
+            coalesced_count: prev ? prev.count : 0,
+          });
+          suppressLogged.set(workerId, { since: nowMs, count: 0 });
+        } else {
+          prev.count += 1;
+        }
+        // 退避到抑制期结束再试，避免 20ms 级空转打满 CPU 与日志管道
+        await sleep(Math.max(suppressTtl, SUPPRESS_BACKOFF_MIN_MS));
         continue;
       }
 
@@ -312,7 +329,7 @@ export class SkillWorkerPool {
       if (agent.instance_id === LEGACY_INSTANCE_ID) {
         const legacyRaw = `${agent.space_id}|${agent.user_id}|${agent.team_id}|${agent.agent_id}`;
         this.logger.error(
-          `[skill-worker-pool] ${workerId} legacy 4-segment tuple detected, purging: ${legacyRaw}`,
+          `【P2】[skill-worker-pool] ${workerId} legacy 4-segment tuple detected, purging: ${legacyRaw}`,
         );
         obsLogger.warn("skill.worker.legacy_tuple_dropped", {
           worker_id: workerId,
@@ -325,7 +342,7 @@ export class SkillWorkerPool {
           await this.opts.queue.purgeRawAgent(legacyRaw);
         } catch (err) {
           this.logger.warn(
-            `[skill-worker-pool] ${workerId} purgeRawAgent(legacy) failed: ${(err as Error).message}`,
+            `【P2】[skill-worker-pool] ${workerId} purgeRawAgent(legacy) failed: ${(err as Error).message}`,
           );
         }
         continue;
@@ -338,7 +355,7 @@ export class SkillWorkerPool {
         if (result?.lockContended) suppressAgent(agent);
       } catch (err) {
         this.logger.error(
-          `[skill-worker-pool] ${workerId} consumeAgent error: ${(err as Error).message}`,
+          `【P2】[skill-worker-pool] ${workerId} consumeAgent error: ${(err as Error).message}`,
         );
         // consumeAgent 抛出 (通常是 resolver 抛错) → 抑制该 agent 一段时间,
         // 让本 loop 拿别的 agent。抑制过期后如果问题没解决还会再试。
