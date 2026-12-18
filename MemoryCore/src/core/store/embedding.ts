@@ -331,7 +331,12 @@ export class LocalEmbeddingService implements EmbeddingService {
     this.logger?.debug?.(
       `${TAG} Input truncated from ${text.length} to ${LOCAL_MAX_INPUT_CHARS} chars (model context limit)`,
     );
-    return text.slice(0, LOCAL_MAX_INPUT_CHARS);
+    let truncated = text.slice(0, LOCAL_MAX_INPUT_CHARS);
+    // Don't cut a UTF-16 surrogate pair in half: a lone high surrogate
+    // serializes to invalid JSON and the embedding API rejects it (HTTP 500).
+    const lastUnit = truncated.charCodeAt(truncated.length - 1);
+    if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) truncated = truncated.slice(0, -1);
+    return truncated;
   }
 
   /**
@@ -514,7 +519,12 @@ export class OpenAIEmbeddingService implements EmbeddingService {
     this.logger?.warn?.(
       `${TAG} Input truncated from ${text.length} to ${this.maxInputChars} chars (maxInputChars limit)`,
     );
-    return text.slice(0, this.maxInputChars);
+    let truncated = text.slice(0, this.maxInputChars);
+    // Don't cut a UTF-16 surrogate pair in half: a lone high surrogate
+    // serializes to invalid JSON and the embedding API rejects it (HTTP 500).
+    const lastUnit = truncated.charCodeAt(truncated.length - 1);
+    if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) truncated = truncated.slice(0, -1);
+    return truncated;
   }
 
   private async _callApi(texts: string[], timeoutOverride?: number): Promise<Float32Array[]> {
