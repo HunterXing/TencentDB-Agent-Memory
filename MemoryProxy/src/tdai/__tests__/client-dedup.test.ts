@@ -41,9 +41,17 @@ interface Fixture {
   captured: CapturedRequest[];
 }
 
-/** Minimal TDAI gateway stand-in: records every request, answers `code: 0`. */
-function startFixture(): Promise<Fixture> {
+/** Minimal TDAI gateway stand-in: records every request, answers `code: 0`.
+ *
+ * Options:
+ *   delayMs   — hold the response open so the first write stays in flight
+ *               (used by the concurrent-duplicate regression).
+ *   failFirst — answer HTTP 500 to the first request only (used to check that
+ *               the in-flight claim is released when a write fails).
+ */
+function startFixture(opts: { delayMs?: number; failFirst?: boolean } = {}): Promise<Fixture> {
   const captured: CapturedRequest[] = [];
+  let served = 0;
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -54,8 +62,14 @@ function startFixture(): Promise<Fixture> {
         headers: req.headers,
         body: raw ? JSON.parse(raw) : {},
       });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ code: 0, data: {} }));
+      served += 1;
+      const fail = Boolean(opts.failFirst) && served === 1;
+      const respond = () => {
+        res.writeHead(fail ? 500 : 200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(fail ? { code: 500, message: "injected failure" } : { code: 0, data: {} }));
+      };
+      if (opts.delayMs && opts.delayMs > 0) setTimeout(respond, opts.delayMs);
+      else respond();
     });
   });
   return new Promise((resolve) => {
@@ -227,4 +241,49 @@ describe("L0 user-message dedup watermark", () => {
     },
     120_000,
   );
+
+  it("dedups concurrent duplicate writes while the first write is still in flight", async () => {
+    const fixture = await startFixture({ delayMs: 25 });
+    try {
+      const client = makeClient(fixture.url, "space-inflight");
+      const identity = makeIdentity({ sessionId: "sess-inflight", taskId: "task-inflight" });
+      const messages = userMessage("并发重复的同一条大消息");
+
+      // Regression for the 2026-12-25 write storm: N concurrent calls checking
+      // the watermark before the first write had completed all saw "not yet
+      // written" and re-wrote the same (huge) user message N times.
+      await Promise.all(Array.from({ length: 8 }, () => client.addConversation(identity, messages)));
+
+      expect(fixture.captured).toHaveLength(1);
+      expect(fixture.captured[0].body.messages?.map((m) => m.role)).toEqual(["user"]);
+
+      // After the first write finished, the watermark still blocks a later repeat.
+      await client.addConversation(identity, messages);
+      expect(fixture.captured).toHaveLength(1);
+    } finally {
+      stopFixture(fixture);
+    }
+  });
+
+  it("releases the in-flight claim when a write fails, so a retry still writes", async () => {
+    const fixture = await startFixture({ failFirst: true });
+    try {
+      const client = makeClient(fixture.url, "space-inflight-fail");
+      const identity = makeIdentity({ sessionId: "sess-inflight-fail", taskId: "task-inflight-fail" });
+      const messages = userMessage("第一次写失败的消息");
+
+      await expect(client.addConversation(identity, messages)).rejects.toThrow(/HTTP 500/);
+
+      // The claim must be released: the retry is allowed to write the user message again.
+      await client.addConversation(identity, messages);
+      expect(fixture.captured).toHaveLength(2);
+      expect(fixture.captured[1].body.messages?.map((m) => m.role)).toEqual(["user"]);
+
+      // Once the retry succeeded, the watermark takes over: a further repeat is deduped.
+      await client.addConversation(identity, messages);
+      expect(fixture.captured).toHaveLength(2);
+    } finally {
+      stopFixture(fixture);
+    }
+  });
 });

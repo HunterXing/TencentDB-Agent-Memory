@@ -28,7 +28,8 @@ const TDAI_CONVERSATION_MAX_MESSAGES = 100;
 // 语义：同一存储身份（endpoint / serviceId / team / user / agent / session /
 // task）下，内容相同的 user 消息在 TTL 窗口内只写一次；assistant 消息不受影响
 // （保证最终回复不丢）。水位在写入成功后才记录，失败重试仍会真正写入
-// （宁重勿丢）；进程重启水位清空，最多多写一轮。
+// （宁重勿丢）；并发重复请求由 l0UserDedupInflight 写前占位拦截（见下）；
+// 进程重启水位清空，最多多写一轮。
 // 存储身份必须进入 key：同一进程可能同时持有指向不同实例 / 租户 / spaceId 的
 // 多个 TdaiClient（多租户部署、多 endpoint 转发），若 key 只含 agent/session/
 // task，A 实例写入后 B 实例的同一内容会被误判为「已写过」而丢弃，那条 user
@@ -37,6 +38,13 @@ const TDAI_CONVERSATION_MAX_MESSAGES = 100;
 const L0_USER_DEDUP_TTL_MS = 10 * 60 * 1000;
 const L0_USER_DEDUP_MAX_ENTRIES = 4096;
 const l0UserDedupSeen = new Map<string, number>();
+
+// 在途占位（in-flight claim）：水位只在这条消息「写入成功之后」才记录，而并发重复请求
+// 会在第一条还没写完时同时来查水位 —— 都查不到，于是一起重写。2026-12-25 实测：同一条
+// 570KB user 消息 12 路并发进来，各自写 70 个分片 → 840 行 L0 / 2 分钟，core 被压到
+// 5s 内答不上健康探针（鉴权 verify 超时 33 次 + 看门狗误报「core 挂了」）。
+// 修法：写之前先 claim 占位；写成功转正式水位并释放；写失败释放占位（下一次重试仍会写）。
+const l0UserDedupInflight = new Map<string, number>();
 
 /**
  * 去重水位 key = 完整存储身份 + 内容指纹。
@@ -63,6 +71,24 @@ function l0UserDedupKey(config: TdaiMemoryConfig, identity: TdaiIdentity, userCo
 function l0UserDedupHit(key: string, now: number): boolean {
   const seenAt = l0UserDedupSeen.get(key);
   return seenAt !== undefined && now - seenAt < L0_USER_DEDUP_TTL_MS;
+}
+
+/**
+ * 写前占位：只有返回 "claimed" 的调用才写 user 消息；"seen"（已写过）与
+ * "inflight"（另一个并发调用正在写同一 key）都跳过 user 消息。
+ * 占位也按 TTL 过期，防止异常路径漏释放后永久挡住。
+ */
+function l0UserDedupClaim(key: string, now: number): "claimed" | "seen" | "inflight" {
+  if (l0UserDedupHit(key, now)) return "seen";
+  const claimedAt = l0UserDedupInflight.get(key);
+  if (claimedAt !== undefined && now - claimedAt < L0_USER_DEDUP_TTL_MS) return "inflight";
+  l0UserDedupInflight.set(key, now);
+  return "claimed";
+}
+
+/** 释放占位（写失败时调用，让下一次重试仍能真正写入）。 */
+function l0UserDedupReleaseInflight(key: string): void {
+  l0UserDedupInflight.delete(key);
 }
 
 /** 记录水位并维持容量上限：接近上限时先淘汰，再落水位。 */
@@ -218,23 +244,25 @@ export class TdaiClient {
 
     const userLenForLog = (messages[0]?.content ?? "").length;
 
-    // L0 user 去重：命中则本轮只写 assistant（若有），不再重复写 user。
+    // L0 user 去重：命中（或同一 key 正被并发写入）则本轮只写 assistant（若有）。
     const now = Date.now();
     let outgoing = messages;
     let pendingDedupKey: string | null = null;
     const userIdx = messages.findIndex((m) => m.role === "user" && m.content.trim().length > 0);
     if (userIdx >= 0) {
       const dedupKey = l0UserDedupKey(this.config, identity, messages[userIdx].content);
-      if (l0UserDedupHit(dedupKey, now)) {
+      const claim = l0UserDedupClaim(dedupKey, now);
+      if (claim === "claimed") {
+        pendingDedupKey = dedupKey;
+      } else {
         outgoing = messages.filter((_, i) => i !== userIdx);
         log.info("tdai-recorder:write-l0-dedup", {
           session: identity.sessionId,
           agent: identity.agentId,
           userLen: messages[userIdx].content.length,
           remaining: outgoing.length,
+          reason: claim,
         });
-      } else {
-        pendingDedupKey = dedupKey;
       }
     }
     if (outgoing.length === 0) return;
@@ -251,27 +279,36 @@ export class TdaiClient {
       userLen: userLenForLog,
     });
 
-    for (let offset = 0; offset < chunkedMessages.length; offset += TDAI_CONVERSATION_MAX_MESSAGES) {
-      const batch = chunkedMessages.slice(offset, offset + TDAI_CONVERSATION_MAX_MESSAGES);
-      await this.postForCtx(
-        "/v3/conversation/add",
-        { teamId: identity.teamId, userId: identity.userId, agentId: identity.agentId },
-        {
-          team_id: identity.teamId,
-          user_id: identity.userId,
-          agent_id: identity.agentId,
-          session_id: identity.sessionId,
-          task_id: identity.taskId,
-          messages: batch,
-        },
-        identity.sessionId,
-        identity.taskId,
-        { includeSession: true, includeTask: true, throwOnError: true },
-      );
+    try {
+      for (let offset = 0; offset < chunkedMessages.length; offset += TDAI_CONVERSATION_MAX_MESSAGES) {
+        const batch = chunkedMessages.slice(offset, offset + TDAI_CONVERSATION_MAX_MESSAGES);
+        await this.postForCtx(
+          "/v3/conversation/add",
+          { teamId: identity.teamId, userId: identity.userId, agentId: identity.agentId },
+          {
+            team_id: identity.teamId,
+            user_id: identity.userId,
+            agent_id: identity.agentId,
+            session_id: identity.sessionId,
+            task_id: identity.taskId,
+            messages: batch,
+          },
+          identity.sessionId,
+          identity.taskId,
+          { includeSession: true, includeTask: true, throwOnError: true },
+        );
+      }
+    } catch (err) {
+      // 写失败：释放占位，下一次重试仍会真正写入（宁重勿丢）。
+      if (pendingDedupKey) l0UserDedupReleaseInflight(pendingDedupKey);
+      throw err;
     }
 
-    // 写入成功后才记录水位：失败重试时不会误跳过 user 消息。
-    if (pendingDedupKey) l0UserDedupRecord(pendingDedupKey, now);
+    // 写入成功：转正式水位并释放占位。
+    if (pendingDedupKey) {
+      l0UserDedupRecord(pendingDedupKey, now);
+      l0UserDedupReleaseInflight(pendingDedupKey);
+    }
   }
 
   async searchL1(identity: TdaiIdentity, query: string): Promise<TdaiL1Memory[]> {
