@@ -50,6 +50,7 @@ COPY package.json package-lock.json ./
 # 使用 BuildKit npm cache mount 大幅加速重复构建。
 RUN --mount=type=cache,id=proxy-npm-cache,target=/root/.npm \
     npm ci \
+        --legacy-peer-deps \
         --no-audit \
         --no-fund
 
