@@ -186,18 +186,15 @@ build_memory_proxy() {
 
   make_cost_guard_stub "$ctx/packages/cost-guard"
 
-  # 源 lockfile 记录的是真实 submodule 结构，与 stub 冲突；换成空壳让 npm 重解析。
-  cat > "$ctx/package-lock.json" <<'JSON'
-{
-  "name": "context-proxy",
-  "version": "0.0.0",
-  "lockfileVersion": 3,
-  "requires": true,
-  "packages": {}
-}
-JSON
+  # 2026-12-26: 不再把 package-lock.json 换成空壳。本分支 package.json/lock 已无
+  # cost-guard 引用（stub 只为目录在位），保留真锁让 Dockerfile 用 npm ci 按锁安装；
+  # 空壳锁会让 npm 按宽范围重新解析 registry 最新版，撞 peer 冲突（2026-12-26 CI 实证）。
+  [[ -s "$ctx/package-lock.json" ]] || die "context 缺 package-lock.json"
+  if grep -q 'packages/cost-guard' "$ctx/package.json" "$ctx/package-lock.json"; then
+    die "package.json/lock 仍引用 cost-guard，需脱敏或改用 stub 路径"
+  fi
 
-  scan "$ctx" src package.json packages
+  scan "$ctx" src package.json package-lock.json Dockerfile
 
   if [[ "$DRY_RUN" == "1" ]]; then
     ok "DRY_RUN=1 → context 就绪在 ${ctx}，跳过 build/push"
