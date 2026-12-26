@@ -49,7 +49,7 @@ COPY package.json package-lock.json ./
 # 安装全部依赖（保留 dev：tsx 运行时需要；保留 optional：sqlite/cos/cost-guard）。
 # 使用 BuildKit npm cache mount 大幅加速重复构建。
 RUN --mount=type=cache,id=proxy-npm-cache,target=/root/.npm \
-    npm install \
+    npm ci \
         --no-audit \
         --no-fund
 
