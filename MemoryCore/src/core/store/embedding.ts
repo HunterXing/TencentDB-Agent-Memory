@@ -633,7 +633,7 @@ export function createEmbeddingService(
 ): EmbeddingService {
   // Remote OpenAI-compatible provider: any provider value other than "local"
   if (config && config.provider !== "local" && "apiKey" in config && config.apiKey) {
-    logger?.debug?.(`${TAG} Using remote embedding (provider=${config.provider}, model=${config.model})`);
+    logger?.debug?.(`${TAG} Using remote embedding (provider=${config.provider}, model=${config.model}, timeoutMs=${(config as OpenAIEmbeddingConfig).timeoutMs ?? "default(10s)"})`);
     return new OpenAIEmbeddingService(config as OpenAIEmbeddingConfig, logger);
   }
 

@@ -464,6 +464,8 @@ export class StorePool {
         model: embCfg.model,
         dimensions: embCfg.dimensions,
         maxInputChars: embCfg.maxInputChars,
+        // timeoutMs 透传：此前漏传 → 退回默认 10s 超时。
+        timeoutMs: embCfg.timeoutMs,
       }, this.logger as StoreLogger);
     }
 

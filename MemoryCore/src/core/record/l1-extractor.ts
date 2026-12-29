@@ -195,7 +195,7 @@ export async function extractL1Memories(params: {
   let scenes: SceneSegment[];
   let earlyEmptyReason: L1EmptyReason | undefined;
   try {
-    const outcome = await callLlmExtraction({
+    let outcome = await callLlmExtraction({
       newMessages,
       backgroundMessages,
       previousSceneName: options.previousSceneName,
@@ -208,6 +208,34 @@ export async function extractL1Memories(params: {
       llmRunner: options.llmRunner,
       instanceId: metricInstanceId,
     });
+    // parse_fail 重试一次：deepseek-flash 输出 JSON 偶发中途断句，该批 L0 曾被整批跳过。
+    // 解析侧失败、LLM 调用本身成功，重试一次大概率拿到合法 JSON；只重试 1 次、不改变游标语义，
+    // 避免持续 parse_fail 时死循环卡住 pipeline。
+    if (outcome.emptyReason === "parse_fail") {
+      try {
+        const retried = await callLlmExtraction({
+          newMessages,
+          backgroundMessages,
+          previousSceneName: options.previousSceneName,
+          config,
+          logger,
+          model: options.model,
+          promptMode: options.promptMode,
+          memoryPrompt: options.memoryPrompt,
+          traceContext: { teamId, userId, agentId, sessionId },
+          llmRunner: options.llmRunner,
+          instanceId: metricInstanceId,
+        });
+        if (retried.emptyReason !== "parse_fail") {
+          logger?.warn?.(`${TAG} parse_fail retry OK (sessionKey=${sessionKey})`);
+          outcome = retried;
+        } else {
+          logger?.warn?.(`${TAG} parse_fail retry still parse_fail (sessionKey=${sessionKey})`);
+        }
+      } catch (retryErr) {
+        logger?.warn?.(`${TAG} parse_fail retry failed: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`);
+      }
+    }
     scenes = outcome.scenes;
     earlyEmptyReason = outcome.emptyReason;
     logger?.debug?.(`${TAG} LLM detected ${scenes.length} scene(s)`);

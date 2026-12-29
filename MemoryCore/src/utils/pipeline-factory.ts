@@ -647,6 +647,15 @@ export function createL1Runner(opts: {
           storage,
         });
 
+        // LLM 抽取失败（success=false，如上游 2056 限额 / 网关 5xx / Invalid JSON response）时
+        // 不再当作「抽出 0 条」处理：曾照常 markL1ExtractionComplete（extracted=0 也推游标）→
+        // 8 批 66 条 L0 的 L1 被静默跳过。改为抛错：pipeline-worker 按 5s/15s/45s 退避重试
+        // （maxRetries=3），游标不动 → 重试或下次触发时从同一位点重抽，数据不丢。
+        if (l1Result.success === false) {
+          throw new Error(
+            `[l1] LLM extraction failed (success=false) group=${group.sessionId || "(empty)"} — cursor not advanced, let worker retry`,
+          );
+        }
         totalExtracted += l1Result.extractedCount;
         totalStored += l1Result.storedCount;
         if (l1Result.storedCount > 0) {

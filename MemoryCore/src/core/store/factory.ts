@@ -140,6 +140,8 @@ export function createStoreBundle(
           dimensions: config.embedding.dimensions,
           sendDimensions: config.embedding.sendDimensions,
           maxInputChars: config.embedding.maxInputChars,
+          // timeoutMs 透传：此前漏传 → OpenAIEmbeddingService 退回默认 10s 超时。
+          timeoutMs: config.embedding.timeoutMs,
         }, logger);
       }
 
