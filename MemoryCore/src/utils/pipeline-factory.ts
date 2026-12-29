@@ -725,6 +725,8 @@ export function createL2Runner(opts: {
   instanceId?: string;
   /** Host-neutral LLM runner for L2 scene extraction (standalone/gateway mode). Must have enableTools=true. */
   llmRunner?: import("../core/types.js").LLMRunner;
+  /** Text-only LLM runner used by scene size governance for semantic compaction. */
+  semanticLlmRunner?: import("../core/types.js").LLMRunner;
   /** StorageAdapter for file operations (COS/local). */
   storage?: StorageAdapter;
   /**
@@ -735,7 +737,7 @@ export function createL2Runner(opts: {
   /** Service-task correlation. Omitted for the in-process scheduler. */
   executionContext?: L3JevExecutionContext;
 }): L2Runner {
-  const { pluginDataDir, cfg, openclawConfig, vectorStore, logger, instanceId, llmRunner, storage, checkpointLock } = opts;
+  const { pluginDataDir, cfg, openclawConfig, vectorStore, logger, instanceId, llmRunner, semanticLlmRunner, storage, checkpointLock } = opts;
   let profileBaseline = new Map<string, { version: number; contentMd5: string; createdAtMs: number }>();
 
   return async (sessionKey: string, cursor?: string) => {
@@ -860,6 +862,7 @@ export function createL2Runner(opts: {
         logger,
         instanceId,
         llmRunner,
+        semanticLlmRunner,
         storage: groupStorage,
         // langfuse: 透传身份四元组，UI 上可按 user/session 列过滤
         traceContext: { teamId: ctx.teamId, userId: ctx.userId, agentId: ctx.agentId, sessionId: ctx.sessionId },

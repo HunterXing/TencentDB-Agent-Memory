@@ -24,6 +24,9 @@ import type { SceneIndexEntry } from "../scene/scene-index.js";
 import { parseSceneBlock, formatSceneBlock } from "../scene/scene-format.js";
 import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-navigation.js";
 import { normalizeSceneFilenames } from "./filename-normalizer.js";
+import { governScenes } from "./scene-governance.js";
+import type { SceneGovernanceReport } from "./scene-governance.js";
+import { SCENE_COMPACT_BUDGET_MS_DEFAULT } from "./scene-governance.js";
 import type { MemoryPromptMode } from "../../config.js";
 import { buildSceneExtractionPrompt } from "../prompts/scene-extraction.js";
 import { report } from "../report/reporter.js";
@@ -116,6 +119,14 @@ export interface SceneExtractorOptions {
    * Must be configured with `enableTools: true`.
    */
   llmRunner?: LLMRunner;
+  /**
+   * Text-only LLM runner for semantic compaction of oversized scene blocks
+   * (scene size governance). When absent, oversized scenes fall back to
+   * deterministic auto-splitting only.
+   */
+  semanticLlmRunner?: LLMRunner;
+  /** Wall-clock budget for the governance compaction pass per extract() call. */
+  sceneGovernanceBudgetMs?: number;
   /** StorageAdapter for file operations (COS/local). Falls back to fs when absent. */
   storage?: StorageAdapter;
   /** langfuse 上报身份四元组（team/user/agent/session）。传下来会填充 trace 顶级字段。 */
@@ -164,6 +175,8 @@ export class SceneExtractor {
   private instanceId: string | undefined;
   private storage: StorageAdapter | undefined;
   private traceContext: TraceContext | undefined;
+  private semanticLlmRunner: LLMRunner | undefined;
+  private sceneGovernanceBudgetMs: number;
 
   /** Log prefix carrying instanceId, so service-mode logs can be filtered per instance. */
   private get tag(): string {
@@ -182,6 +195,8 @@ export class SceneExtractor {
     this.instanceId = opts.instanceId;
     this.storage = opts.storage;
     this.traceContext = opts.traceContext;
+    this.semanticLlmRunner = opts.semanticLlmRunner;
+    this.sceneGovernanceBudgetMs = opts.sceneGovernanceBudgetMs ?? SCENE_COMPACT_BUDGET_MS_DEFAULT;
 
     // Use injected LLMRunner if available, otherwise fall back to CleanContextRunner
     this.runner = opts.llmRunner ?? new CleanContextRunner({
@@ -399,6 +414,38 @@ export class SceneExtractor {
       this.logger?.warn(
         `${this.tag} extract() size guard reverted ${revertedScenes.length} oversized scene update(s) ` +
         `in ${Date.now() - sizeGuardStartMs}ms: ${revertedScenes.join(", ")}`,
+      );
+    }
+
+    // Phase 4.6: Scene size governance — hard cap via semantic compaction then
+    // deterministic auto-split. `enforceSceneSizeLimit` only rejects growth of
+    // already-oversized scenes; this pass actually brings oversized files back
+    // under `maxSceneBytes` (compact with the text-only runner when available,
+    // split on `##` sections when compaction is unavailable or insufficient).
+    const govStartMs = Date.now();
+    try {
+      const govReport = await this.governSceneSizes();
+      if (
+        govReport.compacted.length > 0 ||
+        govReport.split.length > 0 ||
+        govReport.deferred.length > 0 ||
+        govReport.unresolved.length > 0
+      ) {
+        this.logger?.info(
+          `${this.tag} extract() scene governance: compacted=${govReport.compacted.length} ` +
+          `split=${govReport.split.length} deferred=${govReport.deferred.length} ` +
+          `unresolved=${govReport.unresolved.length} (${Date.now() - govStartMs}ms)`,
+        );
+      } else {
+        this.logger?.debug?.(
+          `${this.tag} extract() scene governance: nothing to do (${Date.now() - govStartMs}ms)`,
+        );
+      }
+    } catch (govErr) {
+      // Non-fatal: extraction results stand; next L2 run retries governance.
+      this.logger?.warn(
+        `【P1】${this.tag} extract() scene governance failed (non-fatal): ` +
+        `${govErr instanceof Error ? govErr.message : String(govErr)}`,
       );
     }
 
@@ -925,6 +972,55 @@ export class SceneExtractor {
    * Includes a capacity counter at the top (e.g. "当前场景总数：5 / 15")
    * so the LLM can immediately see how close it is to the limit.
    */
+  /** List scene block filenames (storage adapter or local fs). */
+  private async listSceneBlockFiles(): Promise<string[]> {
+    if (this.storage) {
+      return await this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
+    }
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    try {
+      const all = await fs.default.readdir(path.default.join(this.dataDir, "scene_blocks"));
+      return (all as string[]).filter((f) => f.endsWith(".md"));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Write a scene block raw file (storage adapter or local fs). */
+  private async writeSceneRaw(filename: string, raw: string): Promise<void> {
+    if (this.storage) {
+      await this.storage.writeFile(`${StoragePaths.sceneBlocksDir}${filename}`, raw);
+      return;
+    }
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    await fs.default.writeFile(
+      path.default.join(this.dataDir, "scene_blocks", filename),
+      raw,
+      "utf-8",
+    );
+  }
+
+  /** Run the scene size governance pass (compact → split → hard cap). */
+  private async governSceneSizes(): Promise<SceneGovernanceReport> {
+    return governScenes(
+      {
+        list: () => this.listSceneBlockFiles(),
+        read: (f) => this.readSceneRaw(f),
+        write: (f, raw) => this.writeSceneRaw(f, raw),
+      },
+      {
+        maxSceneBytes: this.maxSceneBytes,
+        semanticRunner: this.semanticLlmRunner,
+        compactBudgetMs: this.sceneGovernanceBudgetMs,
+        logger: this.logger,
+        instanceId: this.instanceId,
+        traceContext: this.traceContext,
+      },
+    );
+  }
+
   private buildSceneSummaries(
     index: SceneIndexEntry[],
     lastEventTimes: ReadonlyMap<string, string> = new Map(),

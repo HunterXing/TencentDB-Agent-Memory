@@ -770,6 +770,7 @@ export class TdaiCore {
         logger: this.logger,
         instanceId: this.instanceId,
         llmRunner: l2l3LlmRunner,
+        semanticLlmRunner,
         storage: this.storage,
       });
       return l2Runner(sessionKey, cursor);
@@ -1172,6 +1173,12 @@ export class TdaiCore {
     const llmRunner = useStandaloneRunner
       ? trackingFactory.createRunner({ enableTools: true })
       : undefined;
+    // Text-only runner for scene size governance (semantic compaction of
+    // oversized scene blocks). Service-mode L2 runs go through this method,
+    // so it has to be wired here as well.
+    const semanticLlmRunner = useStandaloneRunner
+      ? trackingFactory.createRunner({ enableTools: false })
+      : undefined;
 
     const runner = createL2Runner({
       pluginDataDir: this.dataDir,
@@ -1181,6 +1188,7 @@ export class TdaiCore {
       logger: this.logger,
       instanceId: this.instanceId,
       llmRunner,
+      semanticLlmRunner,
       storage: storage ?? this.getStorage(),
       executionContext,
       checkpointLock,
