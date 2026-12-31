@@ -65,6 +65,10 @@ const CC_INTERNAL_PROMPT_PATTERNS: RegExp[] = [
   /^\s*\d+\s*\{"parentUuid"|^\s*\{"parentUuid":\s*"[^"]+","isSidechain"/,
   // CC 用时间戳前缀重放对话日志（[2026-07-11T...][user] / [assistant]）
   /^\s*\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\]]*\]\[(?:user|assistant|system)\]/,
+  // OpenCode 上下文压缩（compaction）请求：把整段会话 transcript（实测单条 22 万字符）
+  // 当成 user 消息回灌。非人类输入 → 整条丢弃，否则被切成 29 个 chunk 逐个 embedding，
+  // 一次 /v3/conversation/add 拖 30-45s，把 core 拖满（连带 auth verify 超时 → 401）。
+  /^\s*The transcript below is quoted from a coding agent['’]s session/i,
   // 注：<persisted-output> / (Bash completed with no output) 移到 2b/2c 的
   //     wrapper 剥离层处理 —— 它们经常和用户下一句拼在同一条 user 消息里，
   //     只应剥除自身、保留用户后续输入。
@@ -86,6 +90,48 @@ export const DSH_RUNTIME_CONTEXT_PREFIX = "Current runtime context.";
 export function isDshRuntimeContextSnapshot(text: string): boolean {
   return text.trimStart().startsWith(DSH_RUNTIME_CONTEXT_PREFIX);
 }
+
+/**
+ * 剥除成对的 `<tag ...>...</tag>` 块，**深度感知**：同名标签可以嵌套
+ * （Hermes 的 `<memory-context>` 实测是两层嵌套 —— 里面再包一个 `<memory-context>`）。
+ * 非贪婪正则 `/<tag>[\s\S]*?<\/tag>/` 遇到嵌套会只吃到第一对、留下孤立的闭合标签，
+ * 所以这里按 token 扫描配对：只在深度回到 0 时才把整块从结果里切掉。
+ * 文本里没有闭合（未配对）时原样保留，不误伤。
+ */
+function stripTagBlocks(text: string, tag: string): string {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>|</${tag}\\s*>`, "gi");
+  let out = "";
+  let cursor = 0;
+  let depth = 0;
+  let blockStart = -1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const isClose = m[0][1] === "/";
+    if (!isClose) {
+      if (depth === 0) blockStart = m.index;
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0) {
+        out += text.slice(cursor, blockStart);
+        cursor = m.index + m[0].length;
+      }
+    }
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
+/**
+ * 单条 user query 的硬上限（字符）。超过即截断。
+ *
+ * 兜底用：未知形态的 harness 再往 user 消息里塞上下文时（实测见过单条 22 万字符的
+ * compaction transcript、14 万字符的 memory-context），上游会把它们切成
+ * 29~100 个 8192 字符 chunk 逐个做 embedding，一次 /v3/conversation/add 跑 30-45s，
+ * 把 core 拖满。已经按形态剥过的（memory-context / transcript）走不到这里；
+ * 真实用户手打的提问远低于此值，截断只影响没识别出来的大段机器文本。
+ */
+const MAX_USER_QUERY_CHARS = 20000;
 
 /**
  * 从原始 user content 文本抽取用户真实键入。
@@ -114,7 +160,7 @@ export function extractUserQueryText(raw: string): string {
     const inner = m[1].trim();
     if (inner) queries.push(inner);
   }
-  if (queries.length > 0) return queries.join("\n\n");
+  if (queries.length > 0) return queries.join("\n\n").slice(0, MAX_USER_QUERY_CHARS);
 
   // 2) 没有显式 user_query：剥离所有"非用户键入"的内容片段，保留剩余的
   //    用户真实输入。核心原则：只有用户手打的文本值得写 L0；一切 tool 回显
@@ -132,6 +178,9 @@ export function extractUserQueryText(raw: string): string {
   //     - session（proxy 自己注入的 session context 包裹）
   //     - persisted-output（CC "Output too large" 大文件占位）
   //     - tool_use_error / tool-use-error / tool-result / tool_result（伪 wrapper）
+  //     - memory-context / memory_context（Hermes 把 TDB 召回记忆整块回灌进 user 消息，
+  //       实测 14 万字符；内含 relevant-memories / user-core / scene-navigation，
+  //       且两层同名嵌套）；后三者一并列上防漏（万一没被外层包住）
   for (const tag of [
     "system-reminder", "system_reminder",
     "additional_data",
@@ -144,8 +193,13 @@ export function extractUserQueryText(raw: string): string {
     // The proxy may prepend L1 recall inside a user-role message. It is
     // context for the model, not text typed by the user.
     "tdai_recalled_l1_memories",
+    // Hermes's recalled-memory block (nested; see stripTagBlocks).
+    "memory-context", "memory_context",
+    "relevant-memories", "relevant_memories",
+    "user-core", "user_core",
+    "scene-navigation", "scene_navigation",
   ]) {
-    text = text.replace(new RegExp(`<${tag}[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi"), "");
+    text = stripTagBlocks(text, tag);
   }
 
   // 2c) 行级过滤：单行匹配的 tool 回显 / 文件片段 / memory frontmatter
@@ -192,6 +246,12 @@ export function extractUserQueryText(raw: string): string {
   // 2f) 折叠多余空行（前面剥除后可能留下大段空行）
   text = text.replace(/\n{3,}/g, "\n\n");
 
+  // 2g) 兜底长度上限
+  text = text.trim();
+  if (text.length > MAX_USER_QUERY_CHARS) {
+    text = text.slice(0, MAX_USER_QUERY_CHARS);
+  }
+
   // 剩余即用户真实输入；若整条本就全是 CC 工件，这里会自然变空 → 不写 L0。
-  return text.trim();
+  return text;
 }
